@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>3D Emotion Tracker</title>
+  <style>
+    :root{--bg:#0b1220;--panel:rgba(255,255,255,0.04);--muted:#9aa3b2;--accent:#00b4ff}
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,#081124 0%,#07101a 100%);font-family:Inter,system-ui,Segoe UI,Roboto,Arial;color:#e6eef6}
+    #app{position:absolute;inset:0;display:flex;align-items:stretch}
+    canvas{display:block}
+    .ui{position:absolute;left:18px;top:18px;background:var(--panel);backdrop-filter:blur(6px);padding:12px 16px;border-radius:10px;border:1px solid rgba(255,255,255,0.02);box-shadow:0 6px 18px rgba(0,0,0,0.6)}
+    .label{font-weight:700;font-size:14px;color:#dbe9f8}
+    .emotion{margin-top:6px;font-size:16px;color:#ffffff}
+    #preview{position:absolute;right:18px;bottom:18px;width:220px;height:160px;border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,0.04);transform:scaleX(-1);box-shadow:0 8px 30px rgba(0,0,0,0.6)}
+    #preview video{width:100%;height:100%;object-fit:cover;filter:brightness(0.95) contrast(1.02)}
+    #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:transparent;z-index:80;pointer-events:none}
+    #loading .box{background:rgba(255,255,255,0.03);padding:18px;border-radius:12px;text-align:center;border:1px solid rgba(255,255,255,0.02)}
+    #loading .title{font-size:18px;margin-bottom:6px;color:#eaf6ff}
+    #loading .sub{font-size:13px;color:var(--muted)}
+    #debug{position:absolute;left:18px;bottom:18px;color:var(--muted);font-size:12px}
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.150.1/build/three.module.js",
+      "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <div class="ui">
+    <div style="display:flex;align-items:center;gap:12px">
+      <div class="label">Emotion</div>
+      <div id="emotionBadges" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+    </div>
+    <div id="emotion" class="emotion">Loading...</div>
+  </div>
+  <div id="preview"><video id="video" autoplay playsinline muted></video></div>
+  <div id="debug"></div>
+  <div id="loading">
+    <div class="box">
+      <div class="title">3D Emotion Tracker</div>
+      <div class="sub">Loading models and initializing WebGL…</div>
+    </div>
+  </div>
+
+  <script type="module">
+  import * as THREE from 'three';
+  import { FilesetResolver, HandLandmarker, FaceLandmarker } from '@mediapipe/tasks-vision';
+
+  const N_PARTICLES = 8000;
+  const app = document.getElementById('app');
+  const loadingEl = document.getElementById('loading');
+  const emotionEl = document.getElementById('emotion');
+  const emotionBadgesEl = document.getElementById('emotionBadges');
+  const debugEl = document.getElementById('debug');
+  const video = document.getElementById('video');
+
+  // EMA smoothing and state
+  const alpha = 0.3; // smoothing factor for EMA
+  const ema = { smile: 0, jaw: 0, eyeWide: 0, browDown: 0 };
+  const state = { smiling: false, jawOpen: false };
+
+  function updateBlendshape(name, value){
+    if(!(name in ema)) ema[name] = 0;
+    ema[name] = alpha * value + (1 - alpha) * ema[name];
+  }
+
+
+  // List of emotions/badges to show
+  const EMOTIONS = ['Neutral','Happy','Sad','Angry','Surprised','Smiling','Jaw Open','Heart','Saturn'];
+
+  function createBadges(){
+    for(const e of EMOTIONS){
+      const b = document.createElement('div');
+      b.textContent = e;
+      b.dataset.emotion = e.toLowerCase();
+      b.style.padding = '6px 8px';
+      b.style.borderRadius = '8px';
+      b.style.fontSize = '12px';
+      b.style.background = 'transparent';
+      b.style.color = 'rgba(240,248,255,0.7)';
+      b.style.border = '1px solid rgba(255,255,255,0.03)';
+      b.style.cursor = 'default';
+      emotionBadgesEl.appendChild(b);
+    }
+  }
+
+  function updateEmotionBadge(name){
+    const key = (name || '').toString().toLowerCase();
+    for(const b of emotionBadgesEl.children){
+      if(b.dataset.emotion === key){
+        b.style.background = 'linear-gradient(90deg, rgba(255,255,255,0.06), rgba(0,180,255,0.08))';
+        b.style.boxShadow = '0 6px 18px rgba(0,180,255,0.08)';
+        b.style.color = '#eaffff';
+        b.style.border = '1px solid rgba(0,180,255,0.2)';
+      } else {
+        b.style.background = 'transparent';
+        b.style.boxShadow = 'none';
+        b.style.color = 'rgba(240,248,255,0.7)';
+        b.style.border = '1px solid rgba(255,255,255,0.03)';
+      }
+    }
+  }
+
+  createBadges();
+
+  // THREE setup
+  const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', alpha: true });
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  app.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.set(0, 0, 5);
+
+  // Create a soft circular texture for points
+  function createSprite(){
+    const size = 128;
+    const canvas = document.createElement('canvas'); canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const grad = ctx.createRadialGradient(size/2,size/2,10,size/2,size/2,size/2);
+    grad.addColorStop(0,'rgba(255,255,255,1)');
+    grad.addColorStop(0.2,'rgba(255,255,255,0.8)');
+    grad.addColorStop(0.5,'rgba(200,200,255,0.25)');
+    grad.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0,0,size,size);
+    const tex = new THREE.CanvasTexture(canvas); tex.needsUpdate = true; return tex;
+  }
+
+  const sprite = createSprite();
+  const material = new THREE.PointsMaterial({ size: 0.035, map: sprite, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, vertexColors: false });
+
+  // Buffers for particle positions
+  const geometry = new THREE.BufferGeometry();
+  const positions = new Float32Array(N_PARTICLES * 3);
+  const current = new Float32Array(N_PARTICLES * 3);
+  const target = new Float32Array(N_PARTICLES * 3);
+
+  // Utility: Fibonacci sphere for base sphere shape
+  function generateSphere(out, radius=1){
+    for(let i=0;i<N_PARTICLES;i++){
+      const phi = Math.acos(1 - 2*(i+0.5)/N_PARTICLES);
+      const theta = Math.PI * (1 + Math.sqrt(5)) * i;
+      const x = Math.cos(theta) * Math.sin(phi) * radius;
+      const y = Math.sin(theta) * Math.sin(phi) * radius;
+      const z = Math.cos(phi) * radius;
+      out[i*3] = x; out[i*3+1] = y; out[i*3+2] = z;
+    }
+  }
+
+  // Generate heart shape (filled) in XY plane, with small Z jitter
+  function generateHeart(out, scale=1){
+    // param t in [0,2pi]
+    for(let i=0;i<N_PARTICLES;i++){
+      const t = Math.random() * Math.PI * 2;
+      const r = Math.pow(Math.random(), 0.6); // bias inward
+      const x = 16 * Math.pow(Math.sin(t),3);
+      const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+      out[i*3] = (x * 0.02 * scale) * r;
+      out[i*3+1] = (y * -0.02 * scale) * r;
+      out[i*3+2] = (Math.random()-0.5) * 0.2 * scale;
+    }
+  }
+
+  // Generate saturn: sphere + ring
+  function generateSaturn(out, radius=0.9){
+    for(let i=0;i<N_PARTICLES;i++){
+      if(Math.random() < 0.28){
+        // ring particle
+        const ang = Math.random()*Math.PI*2;
+        const r = 1.1 + (Math.random()-0.5)*0.25;
+        out[i*3] = Math.cos(ang)*r;
+        out[i*3+1] = (Math.random()-0.5)*0.02;
+        out[i*3+2] = Math.sin(ang)*r;
+      } else {
+        // sphere
+        const u = Math.random();
+        const v = Math.random();
+        const theta = 2*Math.PI*u;
+        const phi = Math.acos(2*v-1);
+        const x = Math.sin(phi)*Math.cos(theta);
+        const y = Math.sin(phi)*Math.sin(theta);
+        const z = Math.cos(phi);
+        out[i*3] = x * radius * (0.85 + 0.3*Math.random());
+        out[i*3+1] = y * radius * (0.85 + 0.3*Math.random());
+        out[i*3+2] = z * radius * (0.85 + 0.3*Math.random());
+      }
+    }
+  }
+
+  // Prepare shape targets
+  const sphereShape = new Float32Array(N_PARTICLES*3);
+  const heartShape = new Float32Array(N_PARTICLES*3);
+  const saturnShape = new Float32Array(N_PARTICLES*3);
+  generateSphere(sphereShape, 1.2);
+  generateHeart(heartShape, 1.2);
+  generateSaturn(saturnShape, 1.1);
+
+  // initialize positions to sphere
+  for(let i=0;i<N_PARTICLES*3;i++){
+    positions[i] = sphereShape[i];
+    current[i] = positions[i];
+    target[i] = positions[i];
+  }
+
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const points = new THREE.Points(geometry, material);
+  scene.add(points);
+
+  // State
+  let activeShape = 'sphere';
+  let handWorld = new THREE.Vector3(0,0,0);
+  let targetColor = new THREE.Color(0x00ffff);
+
+  // MediaPipe setup
+  let handLandmarker = null, faceLandmarker = null;
+
+  async function initMediaPipe(){
+    const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm');
+
+    handLandmarker = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+      runningMode: 'VIDEO',
+      numHands: 1
+    });
+
+    faceLandmarker = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task' },
+      runningMode: 'VIDEO',
+      outputFaceBlendshapes: true
+    });
+  }
+
+  // Webcam
+  async function initCamera(){
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    // mirror preview via CSS transform
+  }
+
+  // Map normalized landmark to world coordinates using camera unproject
+  function landmarkToWorld(landmark){
+    // landmark.x and y are normalized [0..1], z is roughly negative depth
+    const ndc = new THREE.Vector3((landmark.x-0.5)*2, -(landmark.y-0.5)*2, 0.5 + (landmark.z || 0) * 0.7);
+    ndc.unproject(camera);
+    // push a bit forward/back depending on z
+    return ndc;
+  }
+
+  // Frame handling: detect for video and update target
+  async function processFrame(){
+    if(!handLandmarker || !faceLandmarker) return;
+    if(video.readyState < 2) return;
+    try{
+      const now = performance.now();
+
+      // Use video element directly for VIDEO runningMode
+      const handRes = await handLandmarker.detectForVideo(video, now);
+      if(handRes && handRes.landmarks && handRes.landmarks.length>0){
+        const lm = handRes.landmarks[0][8]; // index fingertip
+        handWorld = landmarkToWorld({x: lm.x, y: lm.y, z: lm.z});
+      }
+
+      const faceRes = await faceLandmarker.detectForVideo(video, now);
+      // Debug: log structure once
+      if(window.__mp_debug_once !== true){ console.debug('faceRes', faceRes); window.__mp_debug_once = true; }
+
+      let mouthSmile = 0, jawOpen = 0, eyeWide = 0, browDown = 0;
+      if(faceRes && (faceRes.faceBlendshapes || faceRes.faceBlendshapes?.length)){
+        const fb = faceRes.faceBlendshapes && faceRes.faceBlendshapes[0];
+        const categories = fb?.categories || fb?.categoryScores || fb || [];
+        for(const cat of categories){
+          const name = (cat.categoryName || cat.name || cat.category || '').toLowerCase();
+          const score = (cat.score ?? cat.probability ?? cat.value ?? 0);
+          if(name.includes('smile')) mouthSmile = Math.max(mouthSmile, score);
+          if(name.includes('jaw') && name.includes('open')) jawOpen = Math.max(jawOpen, score);
+          if(name.includes('eye') && name.includes('wide')) eyeWide = Math.max(eyeWide, score);
+          if(name.includes('brow') && name.includes('down')) browDown = Math.max(browDown, score);
+        }
+      }
+      // Update EMA values
+      updateBlendshape('smile', mouthSmile);
+      updateBlendshape('jaw', jawOpen);
+      updateBlendshape('eyeWide', eyeWide);
+      updateBlendshape('browDown', browDown);
+
+      // Hysteresis for smile
+      if(ema.smile > 0.40) state.smiling = true;
+      else if(ema.smile < 0.30) state.smiling = false;
+
+      // Hysteresis for jaw open
+      if(ema.jaw > 0.30) state.jawOpen = true;
+      else if(ema.jaw < 0.20) state.jawOpen = false;
+
+      // Decide current emotion/shape using smoothed state
+      if(state.smiling){ activeShape = 'heart'; targetColor.set(0xff6ea3); emotionEl.textContent = 'Smiling — Heart'; updateEmotionBadge('Smiling'); }
+      else if(state.jawOpen){ activeShape = 'saturn'; targetColor.set(0xd4af37); emotionEl.textContent = 'Jaw Open — Saturn'; updateEmotionBadge('Jaw Open'); }
+      else { activeShape = 'sphere'; targetColor.set(0x00ffff); emotionEl.textContent = 'Neutral — Sphere'; updateEmotionBadge('Neutral'); }
+
+      debugEl.textContent = `ema(smile:${ema.smile.toFixed(2)} jaw:${ema.jaw.toFixed(2)} eye:${ema.eyeWide.toFixed(2)} brow:${ema.browDown.toFixed(2)}) handZ:${handWorld.z.toFixed(2)}`;
+    }catch(e){
+      console.warn('detection error', e);
+    }
+  }
+
+  // Animation loop: lerp particles to chosen target shape, offset by handWorld
+  let last = performance.now();
+  function animate(t){
+    requestAnimationFrame(animate);
+    const now = performance.now(); const dt = Math.min((now-last)/1000, 0.05); last = now;
+
+    // choose target array
+    const chosen = (activeShape === 'heart') ? heartShape : (activeShape === 'saturn' ? saturnShape : sphereShape);
+
+    // compute an offset from handWorld to apply to all targets (so they follow finger)
+    const offset = handWorld.clone();
+    // reduce scale so movement is gentle
+    offset.multiplyScalar(0.9);
+
+    // lerp current towards chosen+offset
+    const speed = 3.0; // higher = quicker morph
+    for(let i=0;i<N_PARTICLES;i++){
+      const ix = i*3, iy = ix+1, iz = ix+2;
+      const tx = chosen[ix] + offset.x;
+      const ty = chosen[iy] + offset.y;
+      const tz = chosen[iz] + offset.z;
+
+      current[ix] += (tx - current[ix]) * (1 - Math.exp(-speed*dt));
+      current[iy] += (ty - current[iy]) * (1 - Math.exp(-speed*dt));
+      current[iz] += (tz - current[iz]) * (1 - Math.exp(-speed*dt));
+
+      positions[ix] = current[ix]; positions[iy] = current[iy]; positions[iz] = current[iz];
+    }
+
+    geometry.attributes.position.needsUpdate = true;
+
+    // color lerp
+    material.color.lerp(targetColor, 1 - Math.exp(-2.0*dt));
+
+    renderer.render(scene, camera);
+  }
+
+  // Wire up resize
+  function onResize(){
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', onResize);
+
+  // Kick off
+  (async ()=>{
+    try{
+      await initCamera();
+      await initMediaPipe();
+
+      // hide loading
+      loadingEl.style.display = 'none';
+
+      // start periodic frame processing at a moderate rate
+      setInterval(processFrame, 100); // 10fps detection to save CPU
+
+      // start render loop
+      animate();
+    }catch(err){
+      loadingEl.querySelector('.sub').textContent = 'Failed to initialize: ' + (err.message||err);
+      console.error(err);
+    }
+  })();
+
+  </script>
+</body>
+</html>
